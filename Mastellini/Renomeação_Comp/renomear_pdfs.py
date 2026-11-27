@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pdfplumber
 from pypdf import PdfReader, PdfWriter
+import unicodedata
 
 
 # ---------------------------------------------------------------------------
@@ -723,6 +724,120 @@ def handle_sicredi_folha(texto: str, caminho: Path):
     return True
 
 
+def _base(s: str) -> str:
+    """Minúsculas e sem acento, mantendo o mesmo tamanho da string origial."""
+    s = unicodedata.normalize("NFC", s)
+    return "".join(unicodedata.normalize("NFD", c)[0] for c in s).lower()
+
+
+def extrair_beneficiario_itau(texto: str) -> str | None:
+    """
+    Boleto Itaú: a linha traz 'Beneficiário: NOME CPF/CNPJ do beneficiário: ...'.
+    Corta o nome antes do rótulo 'CPF/CNPJ'.
+    """
+    nome = extrair_campo_itau(texto, "Beneficiário")
+    if not nome:
+        return None
+    nome = re.split(r"\s+CPF\s*/?\s*CNPJ", nome, flags=re.IGNORECASE)[0]
+    return nome.strip() or None
+
+
+def extrair_valor_pagamento_itau(texto: str) -> str | None:
+    """
+    Boleto Itaú: o rótulo '(=) Valor do pagamento (R$):' fica junto de outros
+    rótulos, e o valor vem no FIM da linha seguinte:
+      Pagador: CPF/CNPJ do pagador: (=) Valor do pagamento (R$):
+      GRUPO MASTELLINI LTDA 11.082.876/0001-40 81.400,00
+    Também cobre o caso de o valor estar na mesma linha, depois do rótulo.
+    """
+    rotulo = "valor do pagamento (r$)"
+    padrao_valor = re.compile(r"(\d{1,3}(?:\.\d{3})*,\d{2})\s*$")
+    linhas = texto.splitlines()
+    for i, linha in enumerate(linhas):
+        base = _base(linha)
+        if rotulo not in base:
+            continue
+        # 1) valor na mesma linha, depois do rótulo
+        resto = linha[base.find(rotulo) + len(rotulo):].strip()
+        m = padrao_valor.search(resto)
+        if m:
+            return m.group(1)
+        # 2) valor no fim da próxima linha não-vazia
+        for prox in linhas[i + 1:]:
+            if prox.strip():
+                m = padrao_valor.search(prox.strip())
+                return m.group(1) if m else None
+        return None
+    return None
+
+
+def handle_itau_boleto(texto: str, caminho: Path):
+    """
+    Comprovante de pagamento de boleto Itaú.
+    Campos: Beneficiário / Valor do pagamento (R$) / Operação efetuada em
+    """
+    if "operacao efetuada em" not in _base(texto):
+        return False
+
+    beneficiario_raw = extrair_beneficiario_itau(texto)
+    valor_raw        = extrair_valor_pagamento_itau(texto)
+    data_raw         = extrair_campo_itau(texto, "Operação efetuada em")
+
+    if not all([beneficiario_raw, valor_raw, data_raw]):
+        avisar_campos_faltando("Itaú Boleto")
+        return True
+
+    data  = limpar_data(data_raw)
+    valor = limpar_valor_monetario(valor_raw)
+
+    renomear_pdf(caminho, montar_nome(data, beneficiario_raw.strip(), valor))
+    return True
+
+
+def extrair_campo_itau(texto: str, rotulo: str) -> str | None:
+    """
+    Procura a primeira linha que COMEÇa com o rótulo (sem considerar acento 
+    ou mauúsculas). Retorna o que vem depois (ignorando ':'); se não houver
+    nada na mesma linha, retorna a próxima linha não-vazia.
+    """
+    rotulo_base = _base(rotulo)
+    linhas = [unicodedata.normalize("NFC", l) for l in texto.splitlines()]
+    for i, linha in enumerate(linhas):
+        l = linha.strip()
+        if _base(l).startswith(rotulo_base):
+            valor = l[len(rotulo):].lstrip(" :").strip()
+            if valor:
+                return valor
+            for prox in linhas[i + 1:]:
+                if prox.strip():
+                    return prox.strip()
+            return None
+    return None
+
+def handle_itau_transferencia(texto: str, caminho: Path):
+    """
+    Comprovante de transferência Itaú.
+    Campos: Nome do recebedor / Transação efetuada em / Valor
+    """
+    if "nome do recebedor" not in _base(texto):
+        return False
+
+    nome_raw  = extrair_campo_itau(texto, "Nome do recebedor")
+    data_raw  = extrair_campo_itau(texto, "Transação efetuada em")
+    valor_raw = extrair_campo_itau(texto, "Valor")
+
+    if not all([nome_raw, data_raw, valor_raw]):
+        avisar_campos_faltando("Itaú Transferência")
+        return True
+
+    data         = limpar_data(data_raw)
+    destinatario = limpar_nome_destinatario(nome_raw)
+    valor        = limpar_valor_monetario(valor_raw)
+
+    renomear_pdf(caminho, montar_nome(data, destinatario, valor))
+    return True
+
+
 # Mapa de bancos -> lista de handlers (ordem importa: testa um a um)
 BANCOS = {
     "BB": [
@@ -745,6 +860,10 @@ BANCOS = {
         handle_sicredi_tributos,
         handle_sicredi_boleto,
         handle_sicredi_folha,
+    ],
+    "Itaú": [
+        handle_itau_transferencia,
+        handle_itau_boleto,
     ],
 }
 
